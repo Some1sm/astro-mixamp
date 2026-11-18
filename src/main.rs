@@ -9,22 +9,21 @@ mixamp - control an Astro MixAmp Pro TR (what Astro Command Center does on Windo
 USAGE: mixamp [-v] [--device /dev/hidrawN] <command> [args]
 
   status                 everything the MixAmp reports (default)
-  preset [1-3]           show or switch the active EQ preset
+  preset [1-4]           show or switch the active EQ preset
   eq [-p N] G1..G5       set the five band gains in dB (-7..7) of preset N (default: active)
-  band [-p N] B HZ [Q]   set band B (1-5) centre frequency (80..15000) and, for 2-4, the Q
+  band [-p N] B HZ [W]   set band B (1-5) centre frequency (80..15000) and, for bands 2-4,
+                         the width W as a multiple of the frequency (0.1..3.0)
   name [-p N] TEXT       rename a preset
   mic 0-100              mic level
   sidetone 0-100         how much of your own voice you hear
   stream mic|voice|game|aux 0-100
-                         levels in the stream-port (USB stream / line out) mix
+                         levels in the stream-port mix (also PipeWire's MixAmp Stream Mix)
   noise-gate streaming|night|home|tournament
-  mic-eq 0-2             microphone EQ preset
-  default-balance 0-255  game/voice balance applied at power-on (0 = all game)
   save                   store the current values in the MixAmp's flash
   raw CMD [BYTE...]      send a raw request (hex) and print the reply
 
 Changes take effect at once but are lost when the MixAmp loses power unless you run
-`mixamp save`. Firmware updates are not possible on Linux; use ACC on Windows.
+`mixamp save`. Firmware updates and Dolby can't be controlled from Linux.
 ";
 
 fn main() -> ExitCode {
@@ -57,9 +56,16 @@ fn take_opt(args: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 fn num<T: std::str::FromStr>(s: Option<&String>, what: &str) -> Result<T> {
-    s.ok_or_else(|| Error::Invalid(format!("missing {what}")))?
-        .parse()
-        .map_err(|_| Error::Invalid(format!("bad {what}: {}", s.unwrap())))
+    let s = s.ok_or_else(|| Error::Invalid(format!("missing {what}")))?;
+    s.parse().map_err(|_| Error::Invalid(format!("bad {what}: {s}")))
+}
+
+/// A preset as people number it (1..4) → wire number (0..3).
+fn preset_arg(s: Option<&String>) -> Result<u8> {
+    match num::<u8>(s, "preset")? {
+        p @ 1..=EQ_PRESETS => Ok(p - 1),
+        _ => Err(Error::Invalid(format!("preset must be 1..{EQ_PRESETS}"))),
+    }
 }
 
 fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<()> {
@@ -68,7 +74,7 @@ fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<(
         None => MixAmp::open_default()?,
     };
     m.verbose = verbose;
-    let preset_opt = take_opt(&mut args, "-p").map(|p| num::<u8>(Some(&p), "preset")).transpose()?;
+    let preset_opt = take_opt(&mut args, "-p").map(|p| preset_arg(Some(&p))).transpose()?;
     let preset = |m: &mut MixAmp| match preset_opt {
         Some(p) => Ok(p),
         None => m.active_preset(),
@@ -79,10 +85,10 @@ fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<(
         "preset" => match args.first() {
             None => {
                 let p = m.active_preset()?;
-                println!("{p} ({})", m.preset_name(p, false).unwrap_or_default());
+                println!("{} ({})", p + 1, m.preset_name(p, false).unwrap_or_default());
                 Ok(())
             }
-            Some(_) => m.set_active_preset(num(args.first(), "preset")?),
+            Some(_) => m.set_active_preset(preset_arg(args.first())?),
         },
         "eq" => {
             if args.len() != EQ_BANDS {
@@ -100,7 +106,7 @@ fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<(
             let freq: u16 = num(args.get(1), "frequency")?;
             let p = preset(&mut m)?;
             let bandwidth = match args.get(2) {
-                Some(q) => q_to_bandwidth(num(Some(q), "Q")?),
+                Some(w) => width_to_bandwidth(num(Some(w), "width")?),
                 None => m.band(p, b)?.active.bandwidth,
             };
             m.set_band(p, b, Band { freq, bandwidth })
@@ -129,8 +135,6 @@ fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<(
                 .ok_or_else(|| Error::Invalid("noise-gate streaming|night|home|tournament".into()))?;
             m.set_noise_gate(mode)
         }
-        "mic-eq" => m.set_mic_eq(num(args.first(), "mic EQ")?),
-        "default-balance" => m.set_default_balance(num(args.first(), "balance")?),
         "save" => {
             m.save()?;
             println!("saved to the MixAmp's flash");
@@ -150,34 +154,31 @@ fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<(
     }
 }
 
+fn pair<T: std::fmt::Display + PartialEq>(p: Pair<T>) -> String {
+    if p.active == p.saved {
+        p.active.to_string()
+    } else {
+        format!("{} (saved: {})", p.active, p.saved)
+    }
+}
+
+fn gate_name(p: &GateParams) -> String {
+    NoiseGate::from_params(p).map_or_else(|| format!("custom [{}]", hex(p)), |g| g.name().to_string())
+}
+
 /// Prints one line per setting; a failed read shows the error instead of stopping.
 fn status(m: &mut MixAmp) -> Result<()> {
     let name = product_name(&m.path).unwrap_or_default();
-    println!("Device      {name} ({})", m.path.display());
+    println!("{:<20}{name} ({})", "Device", m.path.display());
     match m.device_info() {
         Ok(i) => {
             let (y, mo, d, h, mi, _) = i.build;
             println!(
-                "Firmware    {} (built {y}-{mo:02}-{d:02} {h:02}:{mi:02}), id {:04x}:{:04x}",
-                i.firmware, i.vendor_id, i.product_id
+                "{:<20}built {y}-{mo:02}-{d:02} {h:02}:{mi:02}, id {:04x}:{:04x}",
+                "Firmware", i.vendor_id, i.product_id
             );
         }
-        Err(e) => println!("Firmware    ? ({e})"),
-    }
-    fn pair<T: std::fmt::Display + PartialEq>(p: Pair<T>) -> String {
-        if p.active == p.saved {
-            p.active.to_string()
-        } else {
-            format!("{} (saved: {})", p.active, p.saved)
-        }
-    }
-    match m.balance() {
-        Ok(b) => println!("Balance     {b}/255 ({}% game, knob position)", 100 - (b as u32 * 100 / 255)),
-        Err(e) => println!("Balance     ? ({e})"),
-    }
-    match (m.default_balance(false), m.default_balance(true)) {
-        (Ok(a), Ok(s)) => println!("Default bal {}", pair(Pair { active: a, saved: s })),
-        (Err(e), _) | (_, Err(e)) => println!("Default bal ? ({e})"),
+        Err(e) => println!("{:<20}? ({e})", "Firmware"),
     }
     for s in Slider::ALL {
         match m.slider(s) {
@@ -186,35 +187,35 @@ fn status(m: &mut MixAmp) -> Result<()> {
         }
     }
     match m.noise_gate() {
-        Ok(p) => {
-            let n = |v: u8| NoiseGate::from_u8(v).map_or(format!("unknown {v}"), |g| g.name().to_string());
-            println!("{:<20}{}", "Noise gate", pair(Pair { active: n(p.active), saved: n(p.saved) }));
-        }
+        Ok(p) => println!("{:<20}{}", "Noise gate", pair(Pair { active: gate_name(&p.active), saved: gate_name(&p.saved) })),
         Err(e) => println!("{:<20}? ({e})", "Noise gate"),
-    }
-    match (m.mic_eq(false), m.mic_eq(true)) {
-        (Ok(a), Ok(s)) => println!("{:<20}{}", "Mic EQ", pair(Pair { active: a, saved: s })),
-        (Err(e), _) | (_, Err(e)) => println!("{:<20}? ({e})", "Mic EQ"),
     }
     let active = m.active_preset();
     match &active {
-        Ok(p) => println!("{:<20}{p}", "Active EQ preset"),
+        Ok(p) => println!("{:<20}{}", "Active EQ preset", p + 1),
         Err(e) => println!("{:<20}? ({e})", "Active EQ preset"),
     }
-    for p in EQ_PRESETS {
+    for p in 0..EQ_PRESETS {
         let mark = if active.as_ref().ok() == Some(&p) { "*" } else { " " };
-        let name = m.preset_name(p, false).unwrap_or_else(|e| format!("? ({e})"));
-        println!("{mark}Preset {p}: {name}");
+        let name = match (m.preset_name(p, false), m.preset_name(p, true)) {
+            (Ok(a), Ok(s)) => pair(Pair { active: a, saved: s }),
+            (Err(e), _) | (_, Err(e)) => format!("? ({e})"),
+        };
+        println!("{mark}Preset {}: {name}", p + 1);
         let gains = m.gains(p);
         for b in 1..=EQ_BANDS as u8 {
             let g = match &gains {
-                Ok(g) => format!("{:+} dB", g.active[b as usize - 1]),
+                Ok(g) => {
+                    let i = b as usize - 1;
+                    let changed = if g.active[i] != g.saved[i] { format!(" (saved {:+})", g.saved[i]) } else { String::new() };
+                    format!("{:+} dB{changed}", g.active[i])
+                }
                 Err(_) => "?".into(),
             };
             match m.band(p, b) {
                 Ok(band) => {
-                    let q = band.active.q().map_or("shelf".into(), |q| format!("Q {q:.2}"));
-                    println!("    band {b}: {:>5} Hz  {g:>6}  {q}", band.active.freq);
+                    let w = band.active.width().map_or("shelf".into(), |w| format!("width {w:.2}"));
+                    println!("    band {b}: {:>5} Hz  {g:>6}  {w}", band.active.freq);
                 }
                 Err(e) => println!("    band {b}: ? ({e})  {g}"),
             }

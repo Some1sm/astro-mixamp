@@ -24,16 +24,16 @@ hardware, so send games/music to Game and chat apps to Voice. PipeWire's stock p
 
 ```
 mixamp                      # show everything
-mixamp preset 2             # switch EQ preset (the EQ button on the MixAmp does the same)
+mixamp preset 2             # switch EQ preset 1-4 (the EQ button on the MixAmp does the same)
 mixamp eq 3 1 0 -1 2        # five band gains in dB (-7..7) for the active preset
-mixamp band 3 2000 1.4      # band 3 to 2 kHz, Q 1.4 (bands 1 and 5 are shelves)
+mixamp band 3 2000 1.5      # band 3 to 2 kHz, width 1.5 (bands 1 and 5 are shelves)
 mixamp name "Footsteps"     # rename the active preset
 mixamp mic 70               # mic level
 mixamp sidetone 30          # hear yourself
 mixamp noise-gate night     # streaming | night | home | tournament
 mixamp stream game 60       # stream-port mix levels: mic | voice | game | aux
 mixamp save                 # store everything in the MixAmp's flash
-mixamp -v raw 6c            # raw request, frames printed to stderr
+mixamp -v raw ac            # raw request, frames printed to stderr
 ```
 
 Every change takes effect immediately but is lost when the MixAmp loses power until you
@@ -42,18 +42,33 @@ Windows/consoles, since they live in the MixAmp.
 
 ## What can't be done on Linux
 
-- **Firmware updates.** The update protocol isn't reverse-engineered; use ACC on Windows.
-- **Dolby Audio** has no software control here; use the Dolby button on the MixAmp.
-- Anything not listed above that ACC shows. The protocol is the one Astro uses across
-  ACC devices; command codes come from [eh-fifty](https://github.com/tdryer/eh-fifty)
-  (MIT, A50 Gen 4) and HeadsetControl's A50 Gen 4 driver. A control the MixAmp doesn't
-  implement shows as "not reported" in the app and as an error in `mixamp`.
+- **Firmware updates.** Not implemented; use ACC on Windows.
+- **Dolby** and the **game/voice balance** are the button and knob on the MixAmp. ACC's
+  MixAmp code doesn't read or set them over USB.
+- ACC's analog stream-port master volume and stream mute buttons aren't implemented
+  (their commands weren't identified).
 
 ## Protocol
 
 HID interface 6, usage page `0xFF32` / usage `0x74`, report ID 2, 64-byte frames.
-Request `02 CMD LEN PAYLOAD…`, reply `02 STATUS LEN PAYLOAD…` (status 2 = data,
-0 = accepted, 1 = error with an ASCII error name). See `src/lib.rs` for each command.
+Request `02 CMD LEN PAYLOAD…`, reply `02 STATUS LEN DATA…` (status 2 = data,
+0 = accepted, 1 = error with an ASCII name such as `HID_ERROR_UNHANDLED_PACKET`), and
+DATA starts with the command echoed back. The framing matches the A50 Gen 4
+([eh-fifty](https://github.com/tdryer/eh-fifty)), but the MixAmp Pro TR (`9886:0038`)
+has its own command numbers. They come from Astro Command Center's MixAmp code
+(`AstroMixAmpProIapetus`), and every one below was checked on a real MixAmp:
+
+| Read | Write | Setting | Notes |
+|---|---|---|---|
+| `A8 id` | `A2 id value` | slider 0-100 | id 8 mic, 9 sidetone; stream mix 1 mic, 3 voice, 5 game, 7 aux. Reply `id active saved` |
+| `A9 p` | `A3 p g1..g5` | EQ gains of preset p (0-3) | byte = dB + 12. Reply `p, 5 active, 5 saved` |
+| `B0 p b` | `AF p b bw freq` | EQ band b (1-5) | u16 LE; bw = width × 4096 (0 for the shelves), freq in Hz |
+| `AE p saved` | `AD p len text 00` | preset name | |
+| `AC` | `A7 p` | active preset | |
+| `AA` | `A4` + 10 bytes | noise gate parameter block | ACC's four presets are in `src/lib.rs` |
+| `AB` | | "EQ default mode" | read by ACC; meaning unknown, so never written |
+| `03` | | firmware image header | IDs and build date |
+| | `A1` | save active values to flash | |
 
 ## NixOS
 

@@ -35,12 +35,9 @@ fn main() -> std::result::Result<(), eframe::Error> {
 #[derive(Clone, Default)]
 struct Model {
     name: String,
-    firmware: Option<String>,
-    balance: Option<u8>,
-    default_balance: Option<Pair<u8>>,
+    build: Option<String>,
     sliders: Vec<(Slider, Option<Pair<u8>>)>,
-    noise_gate: Option<Pair<u8>>,
-    mic_eq: Option<Pair<u8>>,
+    noise_gate: Option<Pair<GateParams>>,
     active_preset: Option<u8>,
     presets: Vec<PresetModel>,
 }
@@ -59,12 +56,19 @@ impl PresetModel {
             || self.gains.is_some_and(|p| p.active != p.saved)
             || self.bands.iter().flatten().any(|p| p.active != p.saved)
     }
+
+    fn label(&self) -> String {
+        self.name
+            .as_ref()
+            .map(|n| n.active.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Preset {}", self.number + 1))
+    }
 }
 
 impl Model {
     fn read(m: &mut MixAmp) -> Model {
-        let pair = |a: Result<u8>, s: Result<u8>| Some(Pair { active: a.ok()?, saved: s.ok()? });
-        let presets = EQ_PRESETS
+        let presets = (0..EQ_PRESETS)
             .map(|p| PresetModel {
                 number: p,
                 name: m.preset_name(p, false).ok().map(|a| {
@@ -76,23 +80,21 @@ impl Model {
             })
             .collect();
         Model {
-            name: product_name(&m.path).unwrap_or_else(|| "Astro MixAmp".into()),
-            firmware: m.device_info().ok().map(|i| i.firmware),
-            balance: m.balance().ok(),
-            default_balance: pair(m.default_balance(false), m.default_balance(true)),
+            name: product_name(&m.path).unwrap_or_else(|| "Astro MixAmp Pro TR".into()),
+            build: m.device_info().ok().map(|i| {
+                let (y, mo, d, ..) = i.build;
+                format!("{y}-{mo:02}-{d:02}")
+            }),
             sliders: Slider::ALL.into_iter().map(|s| (s, m.slider(s).ok())).collect(),
             noise_gate: m.noise_gate().ok(),
-            mic_eq: pair(m.mic_eq(false), m.mic_eq(true)),
             active_preset: m.active_preset().ok(),
             presets,
         }
     }
 
     fn dirty(&self) -> bool {
-        self.default_balance.is_some_and(|p| p.active != p.saved)
-            || self.sliders.iter().any(|(_, p)| p.is_some_and(|p| p.active != p.saved))
+        self.sliders.iter().any(|(_, p)| p.is_some_and(|p| p.active != p.saved))
             || self.noise_gate.is_some_and(|p| p.active != p.saved)
-            || self.mic_eq.is_some_and(|p| p.active != p.saved)
             || self.presets.iter().any(PresetModel::dirty)
     }
 }
@@ -104,8 +106,6 @@ enum Change {
     Gains(u8, [i8; EQ_BANDS]),
     Band(u8, u8, Band),
     NoiseGate(NoiseGate),
-    MicEq(u8),
-    DefaultBalance(u8),
     Name(u8, String),
 }
 
@@ -116,8 +116,6 @@ impl Change {
             Change::Gains(p, _) => format!("g{p}"),
             Change::Band(p, b, _) => format!("b{p}{b}"),
             Change::NoiseGate(_) => "n".into(),
-            Change::MicEq(_) => "m".into(),
-            Change::DefaultBalance(_) => "d".into(),
             Change::Name(p, _) => format!("t{p}"),
         }
     }
@@ -128,8 +126,6 @@ impl Change {
             Change::Gains(p, g) => m.set_gains(*p, *g),
             Change::Band(p, b, band) => m.set_band(*p, *b, *band),
             Change::NoiseGate(g) => m.set_noise_gate(*g),
-            Change::MicEq(v) => m.set_mic_eq(*v),
-            Change::DefaultBalance(v) => m.set_default_balance(*v),
             Change::Name(p, n) => m.set_preset_name(*p, n),
         }
     }
@@ -141,7 +137,6 @@ struct App {
     error: Option<String>,
     notice: Option<(String, Instant)>,
     last_connect: Option<Instant>,
-    last_poll: Instant,
     pending: Vec<Change>,
     last_flush: Instant,
     name_edit: String,
@@ -156,7 +151,6 @@ impl App {
             error: None,
             notice: None,
             last_connect: None,
-            last_poll: Instant::now(),
             pending: Vec::new(),
             last_flush: Instant::now(),
             name_edit: String::new(),
@@ -209,7 +203,7 @@ impl App {
         };
         for c in std::mem::take(&mut self.pending) {
             if let Err(e) = c.send(dev) {
-                if matches!(e, Error::Io(_)) {
+                if matches!(e, Error::Io(_) | Error::Timeout(_)) {
                     self.dev = None;
                 }
                 self.error = Some(e.to_string());
@@ -219,6 +213,7 @@ impl App {
         self.error = None;
     }
 
+    /// Sends pending changes, runs `f`, then re-reads everything from the MixAmp.
     fn device_op(&mut self, f: impl FnOnce(&mut MixAmp) -> Result<()>, ok: &str) {
         self.flush(true);
         let Some(dev) = self.dev.as_mut() else { return };
@@ -230,6 +225,7 @@ impl App {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+        self.sync_name_edit();
     }
 }
 
@@ -250,24 +246,29 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn unsupported(ui: &mut egui::Ui) {
-    ui.label(RichText::new("not reported by this MixAmp").color(pal().text_muted));
+    ui.label(RichText::new("couldn't read this from the MixAmp").color(pal().text_muted));
+}
+
+fn saved_hint(ui: &mut egui::Ui, text: Option<String>) {
+    match text {
+        Some(t) => ui.label(RichText::new(t).color(pal().text_muted).small()),
+        None => ui.label(""),
+    };
 }
 
 /// A 0-100 slider row bound to a `Pair`; returns the new value when the user moved it.
 fn percent_row(ui: &mut egui::Ui, label: &str, value: &mut Option<Pair<u8>>, hint: &str) -> Option<u8> {
-    ui.label(label).on_hover_text(hint);
+    let r = ui.label(label);
+    if !hint.is_empty() {
+        r.on_hover_text(hint);
+    }
     let mut changed = None;
     match value {
         Some(p) => {
-            let r = ui.add(egui::Slider::new(&mut p.active, 0..=100).suffix(" %"));
-            if r.changed() {
+            if ui.add(egui::Slider::new(&mut p.active, 0..=100).suffix(" %")).changed() {
                 changed = Some(p.active);
             }
-            if p.active != p.saved {
-                ui.label(RichText::new(format!("saved {}", p.saved)).color(pal().text_muted).small());
-            } else {
-                ui.label("");
-            }
+            saved_hint(ui, (p.active != p.saved).then(|| format!("saved {}", p.saved)));
         }
         None => {
             unsupported(ui);
@@ -278,49 +279,44 @@ fn percent_row(ui: &mut egui::Ui, label: &str, value: &mut Option<Pair<u8>>, hin
     changed
 }
 
+fn freq_label(f: u16) -> String {
+    if f >= 1000 {
+        format!("{:.1} kHz", f as f32 / 1000.0)
+    } else {
+        format!("{f} Hz")
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Reconnect every 2 s while unplugged; poll the balance knob while connected.
+        // Reconnect every 2 s while unplugged.
         if self.dev.is_none() && self.last_connect.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.connect();
         }
-        if self.last_poll.elapsed() > Duration::from_millis(400) {
-            self.last_poll = Instant::now();
-            if let Some(dev) = self.dev.as_mut() {
-                match dev.balance() {
-                    Ok(b) => self.model.balance = Some(b),
-                    Err(Error::Io(e)) => {
-                        self.dev = None;
-                        self.error = Some(e);
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
         self.flush(false);
-        ctx.request_repaint_after(Duration::from_millis(if self.pending.is_empty() { 400 } else { 60 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.pending.is_empty() { 1000 } else { 60 }));
 
         let p = pal();
         egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let dirty = self.model.dirty();
-                let save = ui
+                if ui
                     .add_enabled(self.dev.is_some() && dirty, egui::Button::new("Save to MixAmp"))
-                    .on_hover_text("Store the current settings in the MixAmp's flash, so they survive unplugging it");
-                if save.clicked() {
+                    .on_hover_text("Store the current settings in the MixAmp's flash, so they survive unplugging it")
+                    .clicked()
+                {
                     self.device_op(|m| m.save(), "Saved to the MixAmp");
                 }
                 if ui
                     .add_enabled(self.dev.is_some(), egui::Button::new("Reload"))
-                    .on_hover_text("Read every setting from the MixAmp again")
+                    .on_hover_text("Read every setting from the MixAmp again (e.g. after pressing its EQ button)")
                     .clicked()
                 {
                     self.device_op(|_| Ok(()), "Reloaded");
-                    self.sync_name_edit();
                 }
                 if dirty {
-                    ui.label(RichText::new("Unsaved changes: lost when the MixAmp powers off").color(p.text_muted));
+                    ui.label(RichText::new("Unsaved: lost when the MixAmp powers off").color(p.text_muted));
                 } else if let Some((n, t)) = &self.notice {
                     if t.elapsed() < Duration::from_secs(4) {
                         ui.label(RichText::new(n).color(p.accent_cyan));
@@ -341,74 +337,41 @@ impl eframe::App for App {
                     };
                     ui.label(RichText::new("●").color(color));
                     ui.label(text);
-                    if let Some(fw) = &self.model.firmware {
+                    if let Some(b) = &self.model.build {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("firmware {fw}")).color(p.text_muted));
+                            ui.label(RichText::new(format!("firmware {b}")).color(p.text_muted));
                         });
                     }
                 });
                 ui.add_space(8.0);
                 if self.dev.is_none() {
                     ui.label(
-                        "Plug in the MixAmp (PC mode). If it is plugged in, the udev rule that lets \
-                         you open its control interface is missing; see the README.",
+                        "Plug in the MixAmp. If it is plugged in, replug it once after installing \
+                         the app, so the rule that lets you open its control interface applies.",
                     );
                     return;
                 }
-
-                // ── balance
-                section(ui, "Game / voice balance", |ui| {
-                    match self.model.balance {
-                        Some(b) => {
-                            let game = 1.0 - b as f32 / 255.0;
-                            ui.horizontal(|ui| {
-                                ui.label("Voice");
-                                ui.add(
-                                    egui::ProgressBar::new(game)
-                                        .desired_width(ui.available_width() - 50.0)
-                                        .text(format!("{:.0} % game", game * 100.0)),
-                                );
-                                ui.label("Game");
-                            });
-                            ui.label(RichText::new("Set with the knob on the MixAmp.").color(p.text_muted).small());
-                        }
-                        None => unsupported(ui),
-                    }
-                    if let Some(d) = &mut self.model.default_balance {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("At power-on").on_hover_text("Balance the MixAmp starts with (0 = all game, 255 = all voice)");
-                            let mut v = 255 - d.active; // slider runs voice → game like the bar
-                            if ui.add(egui::Slider::new(&mut v, 0..=255).show_value(false)).changed() {
-                                d.active = 255 - v;
-                                let a = d.active;
-                                self.pending.retain(|c| !matches!(c, Change::DefaultBalance(_)));
-                                self.pending.push(Change::DefaultBalance(a));
-                            }
-                        });
-                    }
-                });
 
                 // ── EQ
                 let mut new_preset = None;
                 let mut change = None;
                 section(ui, "Equalizer", |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for pm in &self.model.presets {
-                            let label = pm
-                                .name
-                                .as_ref()
-                                .map(|n| n.active.clone())
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| format!("Preset {}", pm.number));
                             let selected = self.model.active_preset == Some(pm.number);
-                            if ui.selectable_label(selected, format!("{}  {label}", pm.number)).clicked() && !selected {
+                            let mut text = format!("{}  {}", pm.number + 1, pm.label());
+                            if pm.dirty() {
+                                text.push_str(" •");
+                            }
+                            if ui.selectable_label(selected, text).clicked() && !selected {
                                 new_preset = Some(pm.number);
                             }
                         }
                     });
                     ui.label(
-                        RichText::new("The MixAmp's EQ button cycles these too.").color(p.text_muted).small(),
+                        RichText::new("The MixAmp's EQ button cycles these too; press Reload after using it.")
+                            .color(p.text_muted)
+                            .small(),
                     );
                     ui.add_space(6.0);
                     let Some(active) = self.model.active_preset else {
@@ -421,7 +384,7 @@ impl eframe::App for App {
                             ui.horizontal(|ui| {
                                 for i in 0..EQ_BANDS {
                                     ui.vertical(|ui| {
-                                        ui.set_width(70.0);
+                                        ui.set_width(72.0);
                                         let mut v = g.active[i] as i32;
                                         let r = ui.add(
                                             egui::Slider::new(&mut v, GAIN_MIN as i32..=GAIN_MAX as i32)
@@ -433,11 +396,7 @@ impl eframe::App for App {
                                             change = Some(Change::Gains(active, g.active));
                                         }
                                         let f = pm.bands.get(i).copied().flatten().map(|b| b.active.freq);
-                                        ui.label(match f {
-                                            Some(f) if f >= 1000 => format!("{:.1} kHz", f as f32 / 1000.0),
-                                            Some(f) => format!("{f} Hz"),
-                                            None => format!("band {}", i + 1),
-                                        });
+                                        ui.label(f.map_or(format!("band {}", i + 1), freq_label));
                                     });
                                 }
                             });
@@ -465,14 +424,14 @@ impl eframe::App for App {
                                             band.active.freq = f;
                                             change = Some(Change::Band(active, b, band.active));
                                         }
-                                        match band.active.q() {
-                                            Some(q) => {
-                                                let mut q = q;
+                                        match band.active.width() {
+                                            Some(mut w) => {
                                                 if ui
-                                                    .add(egui::DragValue::new(&mut q).range(0.34..=10.0).speed(0.02).prefix("Q "))
+                                                    .add(egui::DragValue::new(&mut w).range(0.1..=3.0).speed(0.01).prefix("width "))
+                                                    .on_hover_text("Bandwidth as a multiple of the centre frequency")
                                                     .changed()
                                                 {
-                                                    band.active.bandwidth = q_to_bandwidth(q);
+                                                    band.active.bandwidth = width_to_bandwidth(w);
                                                     change = Some(Change::Band(active, b, band.active));
                                                 }
                                             }
@@ -494,11 +453,14 @@ impl eframe::App for App {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label("Name");
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.name_edit).char_limit(30).desired_width(200.0));
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.name_edit).char_limit(NAME_MAX).desired_width(220.0),
+                            );
                             let current = pm.name.as_ref().map(|n| n.active.clone()).unwrap_or_default();
-                            if (ui.add_enabled(self.name_edit != current, egui::Button::new("Rename")).clicked()
-                                || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                                && self.name_edit != current
+                            let differs = self.name_edit != current && self.name_edit.len() <= NAME_MAX;
+                            if differs
+                                && (ui.add(egui::Button::new("Rename")).clicked()
+                                    || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
                             {
                                 if let Some(n) = &mut pm.name {
                                     n.active = self.name_edit.clone();
@@ -513,7 +475,6 @@ impl eframe::App for App {
                 }
                 if let Some(np) = new_preset {
                     self.device_op(|m| m.set_active_preset(np), "Preset switched");
-                    self.sync_name_edit();
                 }
 
                 // ── mic
@@ -522,7 +483,7 @@ impl eframe::App for App {
                     egui::Grid::new("mic").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
                         for (s, v) in self.model.sliders.iter_mut() {
                             let hint = match s {
-                                Slider::Mic => "Mic gain",
+                                Slider::Mic => "Mic level",
                                 Slider::Sidetone => "How much of your own voice you hear in the headset",
                                 _ => continue,
                             };
@@ -533,37 +494,25 @@ impl eframe::App for App {
                         ui.label("Noise gate").on_hover_text("Cuts background noise when you're not talking");
                         match &mut self.model.noise_gate {
                             Some(g) => {
-                                let cur = NoiseGate::from_u8(g.active);
+                                let cur = NoiseGate::from_params(&g.active);
                                 egui::ComboBox::from_id_source("gate")
-                                    .selected_text(cur.map_or(format!("mode {}", g.active), |c| c.label().to_string()))
+                                    .selected_text(cur.map_or("Custom".to_string(), |c| c.label().to_string()))
                                     .show_ui(ui, |ui| {
                                         for m in NoiseGate::ALL {
                                             if ui.selectable_label(cur == Some(m), m.label()).clicked() {
-                                                g.active = m as u8;
+                                                g.active = m.params();
                                                 changes.push(Change::NoiseGate(m));
                                             }
                                         }
                                     });
+                                let saved = NoiseGate::from_params(&g.saved).map_or("custom", |m| m.name());
+                                saved_hint(ui, (g.active != g.saved).then(|| format!("saved {saved}")));
                             }
-                            None => unsupported(ui),
-                        }
-                        ui.label("");
-                        ui.end_row();
-                        ui.label("Mic EQ").on_hover_text("Microphone EQ preset; ACC doesn't name them");
-                        match &mut self.model.mic_eq {
-                            Some(e) => {
-                                ui.horizontal(|ui| {
-                                    for v in 0..=2u8 {
-                                        if ui.selectable_label(e.active == v, format!("{}", v + 1)).clicked() {
-                                            e.active = v;
-                                            changes.push(Change::MicEq(v));
-                                        }
-                                    }
-                                });
+                            None => {
+                                unsupported(ui);
+                                ui.label("");
                             }
-                            None => unsupported(ui),
                         }
-                        ui.label("");
                         ui.end_row();
                     });
                 });
@@ -595,7 +544,8 @@ impl eframe::App for App {
 
                 ui.label(
                     RichText::new(
-                        "Firmware updates and Dolby settings need Astro Command Center on Windows.",
+                        "Game/voice balance and Dolby are the knob and button on the MixAmp. \
+                         Firmware updates need Astro Command Center on Windows.",
                     )
                     .color(p.text_muted)
                     .small(),
