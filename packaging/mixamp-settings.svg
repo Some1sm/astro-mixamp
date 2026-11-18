@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- headset band -->
+  <path d="M12 36 V30 a20 20 0 0 1 40 0 V36" fill="none" stroke="#3a3f4b" stroke-width="5" stroke-linecap="round"/>
+  <!-- ear cups -->
+  <rect x="6" y="32" width="13" height="22" rx="5" fill="#16181d" stroke="#3a3f4b" stroke-width="2"/>
+  <rect x="45" y="32" width="13" height="22" rx="5" fill="#16181d" stroke="#3a3f4b" stroke-width="2"/>
+  <!-- EQ bars -->
+  <g fill="#1ea7ff">
+    <rect x="23" y="40" width="3.5" height="14" rx="1.5"/>
+    <rect x="28.5" y="33" width="3.5" height="21" rx="1.5"/>
+    <rect x="34" y="37" width="3.5" height="17" rx="1.5"/>
+    <rect x="39.5" y="44" width="3.5" height="10" rx="1.5"/>
+  </g>
+  <circle cx="12.5" cy="43" r="3" fill="#ff4a1e"/>
+  <circle cx="51.5" cy="43" r="3" fill="#ff4a1e"/>
+</svg>

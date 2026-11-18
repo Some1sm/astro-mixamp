@@ -1,0 +1,3 @@
+# Astro MixAmp Pro TR (9886:0038): let the logged-in user open its control interface,
+# so `mixamp` and the MixAmp app work without root. Must sort before 73-seat-late.rules.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="9886", ATTRS{idProduct}=="0038", TAG+="uaccess"

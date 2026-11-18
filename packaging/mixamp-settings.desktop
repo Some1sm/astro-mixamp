@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MixAmp
+GenericName=Headset Amp Settings
+Comment=EQ presets, mic level, sidetone, noise gate and stream mix for the Astro MixAmp Pro TR
+Exec=mixamp-settings
+Icon=mixamp-settings
+Terminal=false
+Categories=Settings;HardwareSettings;Audio;
+Keywords=astro;mixamp;headset;a40;equalizer;eq;sidetone;microphone;
+StartupWMClass=mixamp-settings
