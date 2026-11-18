@@ -6,6 +6,6 @@ Comment=EQ presets, mic level, sidetone, noise gate and stream mix for the Astro
 Exec=mixamp-settings
 Icon=mixamp-settings
 Terminal=false
-Categories=Settings;HardwareSettings;Audio;
+Categories=Settings;HardwareSettings;
 Keywords=astro;mixamp;headset;a40;equalizer;eq;sidetone;microphone;
 StartupWMClass=mixamp-settings
