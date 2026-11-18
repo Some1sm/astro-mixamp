@@ -157,8 +157,12 @@ pub fn apply_theme(ctx: &egui::Context, font_size_delta: f32) {
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_muted);
 
-    style.visuals.widgets.inactive.bg_fill = p.bg_panel;
+    // egui draws slider tracks (and checkbox boxes) with `bg_fill` and buttons with
+    // `weak_bg_fill`. The sections are filled with bg_panel too, so a bg_panel track
+    // would be invisible: give it its own shade, and fill it up to the handle.
+    style.visuals.widgets.inactive.bg_fill = mix(p.bg_panel, p.text_active, 0.18);
     style.visuals.widgets.inactive.weak_bg_fill = p.bg_panel;
+    style.visuals.slider_trailing_fill = true;
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_active);
 
