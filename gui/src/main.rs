@@ -306,7 +306,16 @@ impl eframe::App for App {
                     .on_hover_text("Store the current settings in the MixAmp's flash, so they survive unplugging it")
                     .clicked()
                 {
-                    self.device_op(|m| m.save(), "Saved to the MixAmp");
+                    self.device_op(
+                        |m| {
+                            m.save()?;
+                            if let Ok(p) = m.active_preset() {
+                                let _ = save_preset_state(p);
+                            }
+                            Ok(())
+                        },
+                        "Saved to the MixAmp",
+                    );
                 }
                 if ui
                     .add_enabled(self.dev.is_some(), egui::Button::new("Reload"))
@@ -369,9 +378,12 @@ impl eframe::App for App {
                         }
                     });
                     ui.label(
-                        RichText::new("The MixAmp's EQ button cycles these too; press Reload after using it.")
-                            .color(p.text_muted)
-                            .small(),
+                        RichText::new(
+                            "The MixAmp's EQ button cycles these too; press Reload after using it. \
+                             Your chosen preset here is remembered across reboots.",
+                        )
+                        .color(p.text_muted)
+                        .small(),
                     );
                     ui.add_space(6.0);
                     let Some(active) = self.model.active_preset else {
@@ -474,7 +486,14 @@ impl eframe::App for App {
                     self.queue(c);
                 }
                 if let Some(np) = new_preset {
-                    self.device_op(|m| m.set_active_preset(np), "Preset switched");
+                    self.device_op(
+                        |m| {
+                            m.set_active_preset(np)?;
+                            let _ = save_preset_state(np);
+                            Ok(())
+                        },
+                        "Preset switched (saved for next boot)",
+                    );
                 }
 
                 // ── mic

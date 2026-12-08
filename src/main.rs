@@ -9,7 +9,8 @@ mixamp - control an Astro MixAmp Pro TR (what Astro Command Center does on Windo
 USAGE: mixamp [-v] [--device /dev/hidrawN] <command> [args]
 
   status                 everything the MixAmp reports (default)
-  preset [1-4]           show or switch the active EQ preset
+  preset [1-4]           show or switch the active EQ preset (remembered locally)
+  restore                re-apply the last saved EQ preset (quiet if none or unplugged)
   eq [-p N] G1..G5       set the five band gains in dB (-7..7) of preset N (default: active)
   band [-p N] B HZ [W]   set band B (1-5) centre frequency (80..15000) and, for bands 2-4,
                          the width W as a multiple of the frequency (0.1..3.0)
@@ -68,12 +69,59 @@ fn preset_arg(s: Option<&String>) -> Result<u8> {
     }
 }
 
-fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<()> {
-    let mut m = match &device {
+fn open_device(device: Option<&str>, verbose: bool) -> Result<MixAmp> {
+    let mut m = match device {
         Some(p) => MixAmp::open(p.as_ref())?,
         None => MixAmp::open_default()?,
     };
     m.verbose = verbose;
+    Ok(m)
+}
+
+fn restore(device: Option<String>, verbose: bool) -> Result<()> {
+    let Some(want) = load_preset_state()? else {
+        return Ok(());
+    };
+    let mut last_err = None;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let res = (|| {
+            let mut m = open_device(device.as_deref(), verbose)?;
+            if m.active_preset()? != want {
+                m.set_active_preset(want)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                println!("restored preset {}", want + 1);
+                return Ok(());
+            }
+            Err(e @ (Error::NotFound | Error::Io(_) | Error::Timeout(_))) => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match last_err {
+        Some(Error::NotFound) => {
+            if verbose {
+                eprintln!("mixamp: restore: no MixAmp found, skipping");
+            }
+            Ok(())
+        }
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<()> {
+    if args.first().map(String::as_str) == Some("restore") {
+        return restore(device, verbose);
+    }
+    let mut m = open_device(device.as_deref(), verbose)?;
     let preset_opt = take_opt(&mut args, "-p").map(|p| preset_arg(Some(&p))).transpose()?;
     let preset = |m: &mut MixAmp| match preset_opt {
         Some(p) => Ok(p),
@@ -88,7 +136,14 @@ fn run(mut args: Vec<String>, device: Option<String>, verbose: bool) -> Result<(
                 println!("{} ({})", p + 1, m.preset_name(p, false).unwrap_or_default());
                 Ok(())
             }
-            Some(_) => m.set_active_preset(preset_arg(args.first())?),
+            Some(_) => {
+                let p = preset_arg(args.first())?;
+                m.set_active_preset(p)?;
+                if let Err(e) = save_preset_state(p) {
+                    eprintln!("mixamp: warning: couldn't save preset state: {e}");
+                }
+                Ok(())
+            }
         },
         "eq" => {
             if args.len() != EQ_BANDS {

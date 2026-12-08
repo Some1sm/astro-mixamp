@@ -466,6 +466,61 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
 }
 
+/// Returns `$XDG_CONFIG_HOME/astro-mixamp/state.conf` (or `$HOME/.config/...`).
+pub fn state_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("astro-mixamp").join("state.conf"))
+}
+
+/// Parses a `state.conf` body and returns the 0-based preset index if `preset=` is set.
+pub fn parse_preset_state(contents: &str) -> Result<Option<u8>> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("preset=") {
+            let v: u8 = val
+                .trim()
+                .parse()
+                .map_err(|_| Error::Invalid(format!("invalid preset in state.conf: {}", val.trim())))?;
+            if (1..=EQ_PRESETS).contains(&v) {
+                return Ok(Some(v - 1));
+            }
+            return Err(Error::Invalid(format!("preset in state.conf must be 1..{EQ_PRESETS}, got {v}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Loads the locally saved 0-based preset index from `state_path()`, if present.
+pub fn load_preset_state() -> Result<Option<u8>> {
+    let Some(path) = state_path() else {
+        return Ok(None);
+    };
+    match fs::read_to_string(&path) {
+        Ok(contents) => parse_preset_state(&contents),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(format!("read {}: {e}", path.display()))),
+    }
+}
+
+/// Saves the 0-based preset index atomically to `state_path()`.
+pub fn save_preset_state(preset: u8) -> Result<()> {
+    check_preset(preset)?;
+    let path = state_path().ok_or_else(|| Error::Io("cannot determine config directory (HOME not set)".into()))?;
+    let dir = path.parent().ok_or_else(|| Error::Io("invalid state path".into()))?;
+    fs::create_dir_all(dir).map_err(|e| Error::Io(format!("create {}: {e}", dir.display())))?;
+    let tmp = dir.join("state.conf.tmp");
+    let body = format!("preset={}\n", preset + 1);
+    fs::write(&tmp, body).map_err(|e| Error::Io(format!("write {}: {e}", tmp.display())))?;
+    fs::rename(&tmp, &path).map_err(|e| Error::Io(format!("rename {}: {e}", path.display())))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +540,18 @@ mod tests {
             assert_eq!(NoiseGate::from_params(&m.params()), Some(m));
         }
         assert_eq!(NoiseGate::from_params(&[0; 10]), None);
+    }
+
+    #[test]
+    fn preset_state_parsing() {
+        assert_eq!(parse_preset_state("").unwrap(), None);
+        assert_eq!(parse_preset_state("# comment\n\n").unwrap(), None);
+        for p in 1..=EQ_PRESETS {
+            let s = format!("# saved\n  preset={p}  \n");
+            assert_eq!(parse_preset_state(&s).unwrap(), Some(p - 1));
+        }
+        assert!(parse_preset_state("preset=0").is_err());
+        assert!(parse_preset_state("preset=5").is_err());
+        assert!(parse_preset_state("preset=abc").is_err());
     }
 }

@@ -24,7 +24,8 @@ hardware, so send games/music to Game and chat apps to Voice. PipeWire's stock p
 
 ```
 mixamp                      # show everything
-mixamp preset 2             # switch EQ preset 1-4 (the EQ button on the MixAmp does the same)
+mixamp preset 2             # switch EQ preset 1-4 (also saved locally for `mixamp restore`)
+mixamp restore              # re-apply the last saved EQ preset
 mixamp eq 3 1 0 -1 2        # five band gains in dB (-7..7) for the active preset
 mixamp band 3 2000 1.5      # band 3 to 2 kHz, width 1.5 (bands 1 and 5 are shelves)
 mixamp name "Footsteps"     # rename the active preset
@@ -39,6 +40,12 @@ mixamp -v raw ac            # raw request, frames printed to stderr
 Every change takes effect immediately but is lost when the MixAmp loses power until you
 `mixamp save` (the app's "Save to MixAmp" button). Saved settings also apply on
 Windows/consoles, since they live in the MixAmp.
+
+> **Note:** On power loss, the MixAmp firmware itself always boots into **EQ Preset 1**
+> and **Dolby Audio ON**. Switching presets via `mixamp preset` or the app saves your
+> choice to `$XDG_CONFIG_HOME/astro-mixamp/state.conf` so `mixamp restore` (triggered
+> automatically on login and USB replug) can re-apply your preferred preset. Dolby
+> state cannot be controlled over USB.
 
 ## What can't be done on Linux
 
